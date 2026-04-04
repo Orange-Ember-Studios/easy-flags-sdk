@@ -5,7 +5,7 @@ export class EasyFlagsClient {
 
   constructor(config: EasyFlagsConfig) {
     this.config = {
-      baseUrl: 'https://api.easyflags.io',
+      baseUrl: "https://easy-flags.orangeember.com/api",
       debug: false,
       ...config,
     };
