@@ -1,0 +1,39 @@
+{
+  "name": "@orange-ember/easy-flags-sdk",
+  "version": "1.0.0",
+  "description": "Official TypeScript SDK for Easy Flags management platform.",
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "tsc --noEmit"
+  },
+  "keywords": [
+    "feature-flags",
+    "feature-toggles",
+    "sdk",
+    "typescript",
+    "javascript",
+    "node",
+    "browser",
+    "edge",
+    "orange-ember",
+    "easy-flags"
+  ],
+  "author": "Seobryn <ing.jose.joya@gmail.com>",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@types/node": "^25.5.2",
+    "ts-node": "^10.9.2",
+    "tsup": "^8.5.1",
+    "typescript": "^5.4.5",
+    "vitest": "^4.1.2"
+  }
+}
