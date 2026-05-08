@@ -60,3 +60,13 @@ const clientNoCache = new EasyFlagsClient({
 - `dist/index.js` (CommonJS)
 - `dist/index.mjs` (ESM)
 - `dist/index.d.ts` (Types)
+
+## Release Commands
+
+```bash
+npm run release:patch  # Bump patch version (1.0.0 -> 1.0.1)
+npm run release:minor  # Bump minor version (1.0.0 -> 1.1.0)
+npm run release:major  # Bump major version (1.0.0 -> 2.0.0)
+```
+
+Uses release-it with conventional-changelog. Commits are auto-grouped.
