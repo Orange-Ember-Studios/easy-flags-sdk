@@ -1,119 +1,53 @@
 import type {
+  DetailedEvaluationResult,
   EasyFlagsConfig,
-  CacheOptions,
+  EasyFlagsEvent,
+  EasyFlagsEventHandler,
+  EasyFlagsLogHandler,
   EvaluationOptions,
   EvaluationResult,
-  CacheEntry
+  EvaluationSource
 } from './types'
+import {
+  buildCacheKey,
+  createCacheStore,
+  createDisabledCache,
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_MAX_STALE_MS
+} from './cache'
+import type { CacheStore } from './cache'
+import {
+  BackoffEvaluationError,
+  DEFAULT_BASE_URL,
+  EvaluationTimeoutError,
+  requestEvaluation,
+  resolveBaseUrl
+} from './request'
 
-type CacheValue = unknown
+const FAILURE_BACKOFF_MS = 2000
 
-interface CacheStore {
-  get: (key: string) => CacheValue
-  set: (key: string, value: CacheValue, ttl: number) => void
-  delete: (key: string) => void
-  clear: () => void
-}
-
-const DEFAULT_BASE_URL = 'https://easy-flags.orangeember.com'
-const DEFAULT_CACHE_TTL_MS = 30000
-const SMART_CONTEXT_GET_LIMIT_BYTES = 1024
-
-function createCacheStore(): CacheStore {
-  const store = new Map<string, CacheEntry<CacheValue>>()
-
-  return {
-    get(key: string) {
-      const entry = store.get(key)
-      if (entry === undefined) {
-        return undefined
-      }
-      if (entry.expiresAt <= Date.now()) {
-        store.delete(key)
-        return undefined
-      }
-      return entry.value
-    },
-    set(key: string, value: CacheValue, ttl: number) {
-      store.set(key, { value, expiresAt: Date.now() + ttl })
-    },
-    delete(key: string) {
-      store.delete(key)
-    },
-    clear() {
-      store.clear()
-    }
-  }
-}
-
-function buildCacheKey(
-  userId: string | undefined,
-  context: Record<string, unknown> | undefined,
+interface CallContext {
   featureKey: string
-): string {
-  const ctx = context ? JSON.stringify(context) : ''
-  return `${featureKey}:${userId ?? ''}:${ctx}`
+  cacheKey?: string
+  startedAt: number
 }
 
-function createDisabledCache(): CacheStore {
-  const noop = () => undefined
-  return {
-    get() {
-      return undefined
-    },
-    set: noop,
-    delete: noop,
-    clear: noop
+function schedulePrewarm(prewarm: () => void): void {
+  if (typeof globalThis.requestIdleCallback === 'function') {
+    globalThis.requestIdleCallback(prewarm)
+  } else {
+    setTimeout(prewarm, 0)
   }
 }
 
-function trimTrailingSlashes(value: string): string {
-  let result = value
-  while (result.endsWith('/')) {
-    result = result.slice(0, -1)
-  }
-  return result
+function createClientCache(config: EasyFlagsConfig): CacheStore {
+  return config.cache?.enabled === false
+    ? createDisabledCache()
+    : createCacheStore(config.maxCacheSize ?? config.cache?.maxCacheSize)
 }
 
-function resolveBaseUrl(configured: string | undefined): string {
-  const trimmed = trimTrailingSlashes(configured ?? DEFAULT_BASE_URL)
-  const withoutApiSuffix = trimmed.endsWith('/api') ? trimmed.slice(0, -4) : trimmed
-  return trimTrailingSlashes(withoutApiSuffix)
-}
-
-function buildEvaluateUrl(baseUrl: string, featureKey: string): string {
-  return `${baseUrl}/api/features/${encodeURIComponent(featureKey)}/evaluate`
-}
-
-function utf8ByteLength(value: string): number {
-  let bytes = 0
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code < 0x80) {
-      bytes += 1
-    } else if (code < 0x800) {
-      bytes += 2
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
-      const next = value.charCodeAt(i + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4
-        i += 1
-      } else {
-        bytes += 3
-      }
-    } else {
-      bytes += 3
-    }
-  }
-  return bytes
-}
-
-function shouldUseGet(
-  userId: string | undefined,
-  context: Record<string, unknown> | undefined
-): boolean {
-  const payload = JSON.stringify({ user_id: userId, context })
-  return utf8ByteLength(payload) <= SMART_CONTEXT_GET_LIMIT_BYTES
+function readFailure(failures: Map<string, number>, cacheKey: string): number | undefined {
+  return failures.get(cacheKey)
 }
 
 export class EasyFlagsClient {
@@ -121,102 +55,241 @@ export class EasyFlagsClient {
   private readonly cache: CacheStore
   private readonly cacheTTL: number
   private readonly baseUrl: string
+  private readonly inFlight = new Map<string, Promise<unknown>>()
+  private readonly failures = new Map<string, number>()
+  private readonly eventHandlers = new Set<EasyFlagsEventHandler>()
 
   constructor(config: EasyFlagsConfig) {
-    this.config = {
-      baseUrl: DEFAULT_BASE_URL,
-      debug: false,
-      ...config
-    }
+    this.config = { baseUrl: DEFAULT_BASE_URL, debug: false, ...config }
     this.baseUrl = resolveBaseUrl(this.config.baseUrl)
-
-    const cacheOptions: CacheOptions = { enabled: true, ttl: DEFAULT_CACHE_TTL_MS }
-    this.cacheTTL = config.cache?.ttl ?? cacheOptions.ttl ?? DEFAULT_CACHE_TTL_MS
-    this.cache = config.cache?.enabled === false ? createDisabledCache() : createCacheStore()
-  }
-
-  private readonly log = (...args: unknown[]) => {
-    if (this.config.debug) {
-      console.log('[EasyFlags]', ...args)
+    this.cacheTTL = config.cache?.ttl ?? DEFAULT_CACHE_TTL_MS
+    this.cache = createClientCache(config)
+    if (config.prewarm !== undefined && config.prewarm.length > 0) {
+      schedulePrewarm(() => {
+        void this.prefetch(config.prewarm ?? [])
+      })
     }
   }
 
-  private async evaluateRequest<T>(
+  private resolveStaleTtl(featureKey: string, override?: number): number {
+    const maxStale = Math.max(0, this.config.maxStale ?? DEFAULT_MAX_STALE_MS)
+    const configured = this.config.cache?.staleTtl ?? this.config.staleTtl
+    const configuredValue = typeof configured === 'object' ? configured[featureKey] : configured
+    return Math.min(maxStale, Math.max(0, override ?? configuredValue ?? maxStale))
+  }
+
+  private hasFailure(cacheKey: string | undefined): boolean {
+    if (cacheKey === undefined) return false
+    const expiresAt = readFailure(this.failures, cacheKey)
+    if (expiresAt === undefined) return false
+    if (expiresAt <= Date.now()) {
+      this.failures.delete(cacheKey)
+      return false
+    }
+    return true
+  }
+
+  private writeLog(level: 'debug' | 'error', args: unknown[]): boolean {
+    try {
+      if (typeof this.config.logger === 'function') this.config.logger('[EasyFlags]', ...args)
+      else if (this.config.logger !== undefined) this.config.logger[level]?.('[EasyFlags]', ...args)
+      else if (this.config.debug) console.log('[EasyFlags]', ...args)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private readonly log: EasyFlagsLogHandler = (...args) => {
+    this.writeLog('debug', args)
+  }
+
+  private readonly logError: EasyFlagsLogHandler = (...args) => {
+    this.writeLog('error', args)
+  }
+
+  private emitEvent(event: EasyFlagsEvent): void {
+    for (const handler of this.eventHandlers) {
+      try {
+        handler(event)
+      } catch (error) {
+        this.logError('Event handler error:', error)
+      }
+    }
+  }
+
+  private emitError(context: CallContext): void {
+    this.emitEvent({
+      type: 'error',
+      featureKey: context.featureKey,
+      durationMs: Date.now() - context.startedAt
+    })
+  }
+
+  private complete<T>(
     featureKey: string,
-    userId: string | undefined,
-    context: Record<string, unknown> | undefined
+    value: T,
+    source: EvaluationSource,
+    startedAt: number
+  ): DetailedEvaluationResult<T> {
+    this.emitEvent({ type: 'evaluate', featureKey, durationMs: Date.now() - startedAt })
+    return { value, source }
+  }
+
+  private failureResult<T>(context: CallContext, defaultValue: T): DetailedEvaluationResult<T> {
+    this.emitError(context)
+    return this.complete(context.featureKey, defaultValue, 'error', context.startedAt)
+  }
+
+  private createContext(featureKey: string, options: EvaluationOptions): CallContext {
+    const startedAt = Date.now()
+    let cacheKey: string | undefined
+    try {
+      cacheKey = buildCacheKey(options.userId, options.context, featureKey)
+    } catch (error) {
+      this.logError('Cache key error:', error)
+    }
+    return { featureKey, cacheKey, startedAt }
+  }
+
+  private storeValue(
+    featureKey: string,
+    options: EvaluationOptions,
+    cacheKey: string | undefined,
+    value: unknown
+  ): void {
+    if (cacheKey !== undefined) {
+      this.cache.set(
+        cacheKey,
+        value,
+        this.cacheTTL,
+        this.resolveStaleTtl(featureKey, options.staleTtl)
+      )
+    }
+  }
+
+  onEvent = (handler: EasyFlagsEventHandler): (() => void) => {
+    this.eventHandlers.add(handler)
+    return () => {
+      this.eventHandlers.delete(handler)
+    }
+  }
+
+  prefetch = (keys: string[]): Promise<void> =>
+    Promise.all(keys.map((key) => this.evaluateDetailed(key, { defaultValue: undefined }))).then(
+      () => undefined
+    )
+
+  private getRequest<T>(
+    featureKey: string,
+    options: EvaluationOptions,
+    cacheKey: string | undefined
   ): Promise<EvaluationResult<T>> {
-    const url = buildEvaluateUrl(this.baseUrl, featureKey)
-    let response: Response
-    if (shouldUseGet(userId, context)) {
-      const params = new URLSearchParams({
-        space_id: String(this.config.spaceId),
-        environment_id: String(this.config.environmentId),
-        api_key: this.config.apiKey
-      })
-      if (userId !== undefined) {
-        params.set('user_id', userId)
-      }
-      if (context !== undefined) {
-        params.set('context', JSON.stringify(context))
-      }
-      response = await fetch(`${url}?${params.toString()}`, { method: 'GET' })
-    } else {
-      const postBody: Record<string, unknown> = {
-        space_id: this.config.spaceId,
-        environment_id: this.config.environmentId,
-        api_key: this.config.apiKey
-      }
-      if (userId === undefined) {
-        postBody.user_id = undefined
-      } else {
-        postBody.user_id = userId
-      }
-      if (context === undefined) {
-        postBody.context = undefined
-      } else {
-        postBody.context = context
-      }
-      response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(postBody)
-      })
+    if (cacheKey !== undefined) {
+      const existing = this.inFlight.get(cacheKey) as Promise<EvaluationResult<T>> | undefined
+      if (existing !== undefined) return existing
     }
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+    const request = requestEvaluation<T>(
+      {
+        baseUrl: this.baseUrl,
+        apiKey: this.config.apiKey,
+        spaceId: this.config.spaceId,
+        environmentId: this.config.environmentId,
+        timeoutMs: this.config.timeoutMs
+      },
+      featureKey,
+      options
+    ).catch((error: unknown) => {
+      if (
+        cacheKey !== undefined &&
+        (error instanceof BackoffEvaluationError || error instanceof EvaluationTimeoutError)
+      ) {
+        this.failures.set(cacheKey, Date.now() + FAILURE_BACKOFF_MS)
+      }
+      throw error
+    })
+    if (cacheKey !== undefined) {
+      this.inFlight.set(cacheKey, request)
+      const cleanup = () => {
+        if (this.inFlight.get(cacheKey) === request) this.inFlight.delete(cacheKey)
+      }
+      void request.then(cleanup, cleanup)
     }
-    return (await response.json()) as EvaluationResult<T>
+    return request
+  }
+
+  private refresh(featureKey: string, options: EvaluationOptions, cacheKey: string): void {
+    if (this.hasFailure(cacheKey)) return
+    const startedAt = Date.now()
+    void this.getRequest(featureKey, options, cacheKey)
+      .then((result) => {
+        if (!result.error && result.value !== null && result.value !== undefined) {
+          this.storeValue(featureKey, options, cacheKey, result.value)
+          this.emitEvent({ type: 'refresh', featureKey, durationMs: Date.now() - startedAt })
+        } else if (result.error) {
+          this.emitError({ featureKey, startedAt })
+        }
+      })
+      .catch((error: unknown) => {
+        this.logError('Background refresh error:', error)
+        this.emitError({ featureKey, startedAt })
+      })
+  }
+
+  private readCached<T>(
+    context: CallContext,
+    options: EvaluationOptions<T>
+  ): DetailedEvaluationResult<T> | undefined {
+    const { cacheKey, featureKey, startedAt } = context
+    if (cacheKey === undefined) return undefined
+    const entry = this.cache.getEntry(cacheKey)
+    if (entry === undefined) return undefined
+    const stale = entry.expiresAt <= Date.now()
+    this.log(`Cache hit for ${featureKey}`)
+    this.emitEvent({ type: 'cache_hit', featureKey, durationMs: Date.now() - startedAt })
+    if (stale) this.refresh(featureKey, options, cacheKey)
+    return this.complete(featureKey, entry.value as T, stale ? 'stale' : 'cache', startedAt)
+  }
+
+  private completeNetwork<T>(
+    context: CallContext,
+    options: EvaluationOptions<T>,
+    result: EvaluationResult<T>
+  ): DetailedEvaluationResult<T> {
+    const { featureKey, cacheKey, startedAt } = context
+    if (result.error) {
+      this.logError(`Evaluation error: ${result.error}`)
+      this.emitError(context)
+      return this.complete(featureKey, options.defaultValue, 'default', startedAt)
+    }
+    if (result.value === null || result.value === undefined) {
+      this.log(`Evaluation returned no value for ${featureKey}`)
+      return this.complete(featureKey, options.defaultValue, 'default', startedAt)
+    }
+    this.storeValue(featureKey, options, cacheKey, result.value)
+    return this.complete(featureKey, result.value, 'network', startedAt)
   }
 
   async evaluate<T>(featureKey: string, options: EvaluationOptions<T>): Promise<T> {
-    const cacheKey = buildCacheKey(options.userId, options.context, featureKey)
-    const cached = this.cache.get(cacheKey) as T | undefined
-    if (cached !== undefined) {
-      this.log(`Cache hit for ${featureKey}`)
-      return cached
-    }
+    return (await this.evaluateDetailed(featureKey, options)).value
+  }
 
+  async evaluateDetailed<T>(
+    featureKey: string,
+    options: EvaluationOptions<T>
+  ): Promise<DetailedEvaluationResult<T>> {
+    const context = this.createContext(featureKey, options)
     try {
-      const result = await this.evaluateRequest<T>(featureKey, options.userId, options.context)
-
-      if (result.error) {
-        this.log(`Evaluation error: ${result.error}`)
-        return options.defaultValue
+      const cached = this.readCached(context, options)
+      if (cached !== undefined) return cached
+      if (this.hasFailure(context.cacheKey)) {
+        return this.failureResult(context, options.defaultValue)
       }
-
-      if (result.value === null || result.value === undefined) {
-        this.log(`Evaluation returned no value for ${featureKey}`)
-        return options.defaultValue
-      }
-
-      this.cache.set(cacheKey, result.value, this.cacheTTL)
-      return result.value
+      const result = await this.getRequest<T>(featureKey, options, context.cacheKey)
+      return this.completeNetwork(context, options, result)
     } catch (error) {
-      this.log('Evaluation error:', error)
-      return options.defaultValue
+      this.logError('Evaluation error:', error)
+      return this.failureResult(context, options.defaultValue)
     }
   }
 
@@ -224,36 +297,24 @@ export class EasyFlagsClient {
     flags: Record<keyof T, string>,
     options: EvaluationOptions<T[keyof T]> & { keys: Array<keyof T> }
   ): Promise<Partial<T>> => {
-    const { userId, context, defaultValue, keys } = options
-
+    const { userId, context, defaultValue, keys, staleTtl, timeoutMs, signal } = options
     const evaluations = keys.map((key) =>
-      this.evaluate(flags[key], {
-        userId,
-        context,
-        defaultValue
-      })
+      this.evaluate(flags[key], { userId, context, defaultValue, staleTtl, timeoutMs, signal })
     )
-
     const resultsArray = await Promise.all(evaluations)
-    const resultPairs = keys.map((k, idx) => [k, resultsArray[idx]] as [keyof T, T[keyof T]])
-    const results = Object.fromEntries(resultPairs) as Partial<T>
-
-    return results
+    const resultPairs = keys.map(
+      (key, index) => [key, resultsArray[index]] as [keyof T, T[keyof T]]
+    )
+    return Object.fromEntries(resultPairs) as Partial<T>
   }
 
   clearCache = () => {
     this.cache.clear()
+    this.failures.clear()
   }
 }
 
-export {
-  createCacheStore,
-  buildCacheKey,
-  resolveBaseUrl,
-  buildEvaluateUrl,
-  shouldUseGet,
-  SMART_CONTEXT_GET_LIMIT_BYTES,
-  DEFAULT_BASE_URL,
-  DEFAULT_CACHE_TTL_MS
-}
-export type { CacheStore, CacheEntry }
+export { buildCacheKey, createCacheStore, DEFAULT_CACHE_TTL_MS, DEFAULT_BASE_URL, resolveBaseUrl }
+export { buildEvaluateUrl, shouldUseGet, SMART_CONTEXT_GET_LIMIT_BYTES } from './request'
+export type { CacheStore } from './cache'
+export type { CacheEntry } from './types'
