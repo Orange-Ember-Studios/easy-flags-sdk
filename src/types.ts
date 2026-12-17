@@ -18,11 +18,19 @@ export interface EvaluationOptions<T = unknown> {
   defaultValue: T
 }
 
+export interface RateLimitInfo {
+  remaining: number
+  limit: number
+}
+
 export interface EvaluationResult<T = unknown> {
-  value: T
-  matched: boolean
-  reason?: string
+  feature_key: string
+  value: T | null
+  evaluation_time_ms: number
+  environment: number
+  tracked: boolean
   error?: string
+  rate_limit?: RateLimitInfo
 }
 
 export interface BatchEvaluationOptions {

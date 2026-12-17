@@ -6,7 +6,7 @@ Official TypeScript SDK for the **Easy Flags** feature flag management platform.
 
 - 🚀 **Universal Support**: Works seamlessly in Node.js, Browsers, and Edge environments.
 - 🛡️ **Strongly Typed**: Full TypeScript support with generics for flag values.
-- 📉 **Smart Context**: Automatically optimizes requests (GET/POST) based on context size.
+- 📉 **Smart Context**: Automatically optimizes requests (GET with query params for small contexts, POST with a JSON body for larger ones, threshold 1 KB of payload).
 - 🔇 **Silent Fail**: Never breaks your app – returns user-defined defaults if the service is unavailable.
 - 📦 **Modern Bundle**: Shipped in ESM and CommonJS formats.
 
@@ -29,8 +29,8 @@ import { EasyFlagsClient } from "@orange-ember/easy-flags-sdk";
 
 const client = new EasyFlagsClient({
   apiKey: "your-api-key",
-  spaceId: "your-space-id",
-  environmentId: "your-environment-id",
+  spaceId: 1,
+  environmentId: 1,
 });
 ```
 
@@ -64,13 +64,14 @@ const buttonColor = await client.evaluate<string>("signup-btn-color", {
 
 ## Advanced Configuration
 
-| Option          | Type      | Default      | Description                                      |
-| --------------- | --------- | ------------ | ------------------------------------------------ |
-| `apiKey`        | `string`  | **Required** | Your Easy Flags API Key.                         |
-| `spaceId`       | `string`  | **Required** | The ID of your Space.                            |
-| `environmentId` | `string`  | **Required** | The ID of the environment (e.g., prod, staging). |
-| `baseUrl`       | `string`  | `https://`   | Custom API base URL.                             |
-| `debug`         | `boolean` | `false`      | Enable console logging for debugging.            |
+| Option          | Type      | Default                                    | Description                                      |
+| --------------- | --------- | ------------------------------------------ | ------------------------------------------------ |
+| `apiKey`        | `string`  | **Required**                               | Your Easy Flags API Key.                         |
+| `spaceId`       | `number`  | **Required**                               | The ID of your Space.                            |
+| `environmentId` | `number`  | **Required**                               | The ID of the environment (e.g. prod, staging). |
+| `baseUrl`       | `string`  | `https://easy-flags.orangeember.com`       | Custom API base URL (with or without `/api`).    |
+| `debug`         | `boolean` | `false`                                    | Enable console logging for debugging.            |
+| `cache`         | `object`  | `{ enabled: true, ttl: 30000 }`            | In-memory cache TTL in ms; disable with `enabled: false`. |
 
 ## Error Handling
 
@@ -81,6 +82,18 @@ const flag = await client.evaluate("my-flag", {
   defaultValue: "safe-value",
 });
 // result is always 'safe-value' if something goes wrong
+```
+
+## Batch Evaluation
+
+`evaluateAll()` evaluates several flags in parallel, one request per flag. The server has no batch endpoint, so this is an N-request fan-out rather than a single call — prefer it only when you need multiple flags at once and can afford the extra round-trips.
+
+```typescript
+const flags = { showBanner: "banner-feature", newCheckout: "checkout-v2" } as const;
+const results = await client.evaluateAll(flags, {
+  keys: ["showBanner", "newCheckout"],
+  defaultValue: false,
+});
 ```
 
 ## License
